@@ -569,6 +569,19 @@ def dividends_analysis():
     }
 
 
+@app.route("/dividends_panel", methods=['GET'])
+def dividends_panel():
+    """Per-ticker all-time dividends and annualized yield for a selected period."""
+    try:
+        period = request.args.get('period', 'ALL')
+        ref_date = request.args.get('ref_date')
+        div_analytics = benchmarks.DividendAnalytics(DB_PATH)
+        return jsonify(div_analytics.per_ticker_dividends(period, ref_date))
+    except Exception as e:
+        logger.error(f"Dividends panel error: {e}")
+        return jsonify({"error": str(e)}), 500
+
+
 @app.route("/rebalance", methods=['GET'])
 def rebalance():
     """Get rebalancing suggestions (equal weight)."""

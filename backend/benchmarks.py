@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 from . import base, misc_fetcher, ticker_fetcher, fx_fetcher
-from .api import PortfolioStats, compute_portfolio_series
+from .api import PortfolioStats, compute_portfolio_series, Period
 from .benchmark_fetcher import get_benchmark_prices_from_db
 from utils import utils
 
@@ -627,6 +627,79 @@ class DividendAnalytics:
             'annualized_yield_on_cost_pct': round(float(ann_yoc), 2),
             'total_dividends': round(float(total_divs), 2),
             'total_cost_basis': round(float(cost), 2),
+        }
+
+    def per_ticker_dividends(self, period='ALL', ref_date=None):
+        """Per-ticker all-time dividends and annualized yield for a period."""
+        ref_dt = ref_date or utils.date2str(datetime.now())
+        portfolio_start = self.misc_fetcher.fetch_fst_trans()
+        period_obj = Period(period or 'ALL', ref_dt, portfolio_start)
+        window_start = utils.date2str(utils.str2date(ref_dt) - period_obj.delta)
+
+        df_divs = self.misc_fetcher.fetch_dividend_amt(portfolio_start, ref_dt)
+        if df_divs.empty:
+            return {
+                'period': period or 'ALL',
+                'period_start': window_start,
+                'ref_date': ref_dt,
+                'rows': [],
+            }
+
+        df_divs = df_divs.copy()
+        df_divs['DIV_DATE'] = pd.to_datetime(df_divs['DATE'], errors='coerce').dt.strftime('%Y-%m-%d')
+        df_divs['AMT'] = pd.to_numeric(df_divs['AMT'], errors='coerce').fillna(0)
+        df_divs = df_divs.dropna(subset=['DIV_DATE'])
+
+        by_ticker_all = df_divs.groupby('TICKER')['AMT'].sum()
+
+        ps = PortfolioStats(self.db_path, ref_dt)
+        df_port = ps.df_portfolio
+        if not df_port.empty:
+            df_port = df_port[df_port['N_SHARES'] > 0]
+        value_map = dict(zip(df_port['TICKER'], df_port['TOTAL_VALUE'])) if not df_port.empty else {}
+
+        first_trans = self.db_conn.read_query(
+            "SELECT TICKER, MIN(DATE(DATE)) as FST_DT FROM `TRANSACTION` GROUP BY TICKER"
+        )
+        first_map = (
+            dict(zip(first_trans['TICKER'], first_trans['FST_DT']))
+            if not first_trans.empty else {}
+        )
+
+        ref_dt_parsed = utils.str2date(ref_dt)
+        rows = []
+        for ticker, all_divs in by_ticker_all.items():
+            ticker = str(ticker)
+            first_dt = first_map.get(ticker)
+            eff_start = window_start
+            if first_dt and first_dt > eff_start:
+                eff_start = first_dt
+
+            ticker_divs = df_divs[
+                (df_divs['TICKER'] == ticker) & (df_divs['DIV_DATE'] >= eff_start)
+            ]
+            period_divs = float(ticker_divs['AMT'].sum())
+            n_days = (ref_dt_parsed - utils.str2date(eff_start)).days
+            market_value = float(value_map.get(ticker, 0) or 0)
+
+            ann_yield = None
+            if market_value > 0 and n_days > 0:
+                ann_yield = round(period_divs / market_value * (365.0 / n_days) * 100.0, 2)
+
+            rows.append({
+                'ticker': ticker,
+                'all_time_dividends': round(float(all_divs), 2),
+                'period_dividends': round(period_divs, 2),
+                'market_value': round(market_value, 2),
+                'annualized_yield_pct': ann_yield,
+            })
+
+        rows.sort(key=lambda r: r['all_time_dividends'], reverse=True)
+        return {
+            'period': period or 'ALL',
+            'period_start': window_start,
+            'ref_date': ref_dt,
+            'rows': rows,
         }
 
 
