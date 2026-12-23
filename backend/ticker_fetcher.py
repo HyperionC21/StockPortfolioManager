@@ -100,7 +100,12 @@ class TickerFetcher(DataFetcher):
                     print(f'Ticker {row["TICKER"]} not found on yahoo finance')
                     continue
             hist = hist[['TICKER', 'Date', 'Open', 'High', 'Low', 'Close']]
-            hist.columns = list(map(lambda x: x.upper(), hist.columns))	
+            hist.columns = list(map(lambda x: x.upper(), hist.columns))
+            # Yahoo can return a placeholder row for the current session with NaN OHLC.
+            hist = hist.dropna(subset=['OPEN', 'HIGH', 'LOW', 'CLOSE']).reset_index(drop=True)
+            if hist.empty:
+                print(f'No complete price rows for {row["TICKER"]}')
+                continue
             try:
                 self.db_conn.insert_data(hist, 'SECURITY_VALUES')
             except Exception as e:
