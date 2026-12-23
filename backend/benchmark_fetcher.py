@@ -63,6 +63,10 @@ class BenchmarkFetcher:
                     continue
 
                 hist = hist[['Close']].reset_index()
+                # Yahoo can return a current-session placeholder row with NaN close.
+                hist = hist.dropna(subset=['Close']).reset_index(drop=True)
+                if hist.empty:
+                    continue
                 # Strip timezone from Date if present
                 if hasattr(hist['Date'].dtype, 'tz') and hist['Date'].dtype.tz is not None:
                     hist['Date'] = hist['Date'].dt.tz_localize(None)
@@ -97,6 +101,7 @@ def get_benchmark_prices_from_db(db_conn: base.BaseDBConnector,
             WHERE TICKER = '{ticker}'
               AND DATE >= '{start_date}'
               AND DATE <= '{end_date}'
+              AND CLOSE IS NOT NULL
             ORDER BY DATE
         ''')
         if df.empty:

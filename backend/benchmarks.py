@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 from . import base, misc_fetcher, ticker_fetcher, fx_fetcher
-from .api import PortfolioStats
+from .api import PortfolioStats, compute_portfolio_series
 from .benchmark_fetcher import get_benchmark_prices_from_db
 from utils import utils
 
@@ -53,25 +53,16 @@ class PortfolioBenchmark:
     def _get_portfolio_series(self):
         """Build a time series of portfolio profit and cost values."""
         date_range = list(utils.daterange(self.start_date, self.end_date, self.step))
-        rows = []
-        for dt in date_range:
-            dt_str = utils.date2str(dt) if isinstance(dt, datetime) else dt
-            try:
-                ps = PortfolioStats(self.db_path, dt_str,
-                                    self.filters, self.filter_kind)
-                rows.append({
-                    'date': dt_str,
-                    'nav': ps.get_nav(),
-                    'profit': ps.get_profit(),
-                    'cost': ps.get_cost(),
-                })
-            except Exception:
-                continue
+        if not date_range:
+            return pd.DataFrame()
+        dates = [utils.date2str(dt) if isinstance(dt, datetime) else dt for dt in date_range]
 
-        df = pd.DataFrame(rows)
+        df = compute_portfolio_series(
+            self.db_path, dates, self.filters, self.filter_kind
+        ).copy()
         if len(df) > 0:
-            df['date'] = pd.to_datetime(df['date'])
-            df = df.set_index('date').sort_index()
+            df.index = pd.to_datetime(df.index)
+            df = df.sort_index()
         return df
 
     def _get_portfolio_nav_series(self):
@@ -197,41 +188,76 @@ class RiskMetrics:
         self.filters = filters
         self.filter_kind = filter_kind
 
-        self._nav_series = None
+        self._series = None
         self._returns = None
+
+    def _get_series(self):
+        """Cached portfolio series (nav, cost, profit, fee)."""
+        if self._series is not None:
+            return self._series
+
+        date_range = list(utils.daterange(self.start_date, self.end_date, self.step))
+        if not date_range:
+            self._series = pd.DataFrame()
+            return self._series
+        dates = [utils.date2str(dt) if isinstance(dt, datetime) else dt for dt in date_range]
+        self._series = compute_portfolio_series(
+            self.db_path, dates, self.filters, self.filter_kind
+        ).copy()
+        if len(self._series) > 0:
+            self._series.index = pd.to_datetime(self._series.index)
+            self._series = self._series.sort_index()
+        return self._series
 
     def _get_nav_series(self):
         """Cached NAV series."""
-        if self._nav_series is not None:
-            return self._nav_series
-
-        date_range = list(utils.daterange(self.start_date, self.end_date, self.step))
-        navs = []
-        for dt in date_range:
-            dt_str = utils.date2str(dt) if isinstance(dt, datetime) else dt
-            try:
-                ps = PortfolioStats(self.db_path, dt_str,
-                                    self.filters, self.filter_kind)
-                navs.append({'date': dt_str, 'nav': ps.get_nav()})
-            except Exception:
-                continue
-
-        self._nav_series = pd.DataFrame(navs)
-        if len(self._nav_series) > 0:
-            self._nav_series['date'] = pd.to_datetime(self._nav_series['date'])
-            self._nav_series = self._nav_series.set_index('date').sort_index()
-        return self._nav_series
+        frame = self._get_series()
+        return frame[['nav']] if not frame.empty else frame
 
     def _get_returns(self):
-        """Cached periodic returns."""
+        """Cached periodic returns, excluding cash-flow effects.
+
+        Uses the change in unrealized/realized profit relative to the previous
+        cost basis so contributions and withdrawals do not distort returns.
+        """
         if self._returns is not None:
             return self._returns
-        nav = self._get_nav_series()
-        if nav.empty or len(nav) < 2:
+        frame = self._get_series()
+        if frame.empty or len(frame) < 2:
             self._returns = pd.Series(dtype=float)
         else:
-            self._returns = nav['nav'].pct_change().dropna()
+            self._returns = (
+                frame['profit'].diff() / frame['cost'].shift(1)
+            ).replace([np.inf, -np.inf], np.nan).dropna()
         return self._returns
+
+    def _aligned_benchmark_returns(self, benchmark_ticker='SPY'):
+        """Benchmark returns aligned to the portfolio return dates."""
+        returns = self._get_returns()
+        frame = self._get_series()
+        if returns.empty or frame.empty:
+            return None
+
+        try:
+            bench_df = get_benchmark_prices_from_db(
+                self.db_conn, benchmark_ticker, self.start_date, self.end_date
+            )
+            if bench_df.empty:
+                bench = base.yf.Ticker(benchmark_ticker)
+                raw = bench.history(start=self.start_date, end=self.end_date)
+                if raw.empty:
+                    return None
+                raw.index = raw.index.tz_localize(None)
+                bench_df = raw[['Close']].rename(columns={'Close': 'price'})
+
+            prices = bench_df['price'].dropna().sort_index()
+            if prices.empty:
+                return None
+            aligned = prices.reindex(prices.index.union(frame.index)).ffill().reindex(frame.index)
+            bench_returns = aligned.pct_change()
+            return bench_returns.reindex(returns.index)
+        except Exception:
+            return None
 
     def volatility(self):
         """Annualized portfolio volatility (standard deviation of returns)."""
@@ -268,11 +294,11 @@ class RiskMetrics:
 
         periods_per_year = 365 / self.step
         ann_return = (1 + returns.mean()) ** periods_per_year - 1
-        downside = returns[returns < 0]
+        downside = returns.clip(upper=0)
 
-        if downside.empty or downside.std() == 0:
+        downside_dev = np.sqrt((downside ** 2).mean()) * np.sqrt(periods_per_year)
+        if downside_dev == 0:
             return None
-        downside_dev = downside.std() * np.sqrt(periods_per_year)
         return round(float((ann_return - self.risk_free_rate) / downside_dev), 2)
 
     def max_drawdown(self):
@@ -280,22 +306,27 @@ class RiskMetrics:
         Maximum Drawdown — largest peak-to-trough decline in portfolio value.
         Returns a dict with drawdown %, peak date, and trough date.
         """
-        nav = self._get_nav_series()
-        if nav.empty or len(nav) < 2:
+        frame = self._get_series()
+        returns = self._get_returns()
+        if frame.empty or returns.empty or len(frame) < 2:
             return None
 
-        cummax = nav['nav'].cummax()
-        drawdown = (nav['nav'] - cummax) / cummax
+        # Unitized equity curve so contributions/withdrawals are not drawdowns.
+        equity = (1 + returns).cumprod()
+        equity = pd.concat([pd.Series([1.0], index=[frame.index[0]]), equity])
+        equity = equity[~equity.index.duplicated(keep='last')].sort_index()
+        cummax = equity.cummax()
+        drawdown = (equity - cummax) / cummax
 
         trough_idx = drawdown.idxmin()
-        peak_idx = nav['nav'][:trough_idx].idxmax()
+        peak_idx = equity[:trough_idx].idxmax()
 
         return {
             'max_drawdown_pct': round(float(drawdown.min()) * 100, 2),
             'peak_date': peak_idx.strftime('%Y-%m-%d'),
             'trough_date': trough_idx.strftime('%Y-%m-%d'),
-            'peak_value': round(float(nav['nav'][peak_idx]), 2),
-            'trough_value': round(float(nav['nav'][trough_idx]), 2),
+            'peak_value': round(float(equity[peak_idx]), 4),
+            'trough_value': round(float(equity[trough_idx]), 4),
         }
 
     def calmar_ratio(self):
@@ -322,35 +353,16 @@ class RiskMetrics:
             return None
 
         try:
-            bench_df = get_benchmark_prices_from_db(
-                self.db_conn, benchmark_ticker, self.start_date, self.end_date
-            )
-            if bench_df.empty:
-                # Fall back to live YF
-                bench = base.yf.Ticker(benchmark_ticker)
-                raw = bench.history(start=self.start_date, end=self.end_date)
-                if raw.empty:
-                    return None
-                raw.index = raw.index.tz_localize(None)
-                bench_df = raw[['Close']].rename(columns={'Close': 'price'})
-            bench_returns = bench_df['price'].resample(f'{self.step}D').last().pct_change().dropna()
-        except Exception:
-            return None
-
-        # Align
-        common = returns.index.intersection(bench_returns.index)
-        if len(common) < 5:
-            # Try aligning by nearest date
-            port_weekly = returns.resample('W-FRI').last().dropna()
-            bench_weekly = bench_returns.resample('W-FRI').last().dropna()
-            common = port_weekly.index.intersection(bench_weekly.index)
+            bench_returns = self._aligned_benchmark_returns(benchmark_ticker)
+            if bench_returns is None:
+                return None
+            common = returns.index.intersection(bench_returns.dropna().index)
             if len(common) < 5:
                 return None
-            r_p = port_weekly.loc[common]
-            r_b = bench_weekly.loc[common]
-        else:
             r_p = returns.loc[common]
             r_b = bench_returns.loc[common]
+        except Exception:
+            return None
 
         covar = np.cov(r_p.values, r_b.values)
         if covar[1, 1] == 0:
@@ -368,23 +380,18 @@ class RiskMetrics:
             return None
 
         try:
-            bench_df = get_benchmark_prices_from_db(
-                self.db_conn, benchmark_ticker, self.start_date, self.end_date
-            )
-            if bench_df.empty:
-                bench = base.yf.Ticker(benchmark_ticker)
-                raw = bench.history(start=self.start_date, end=self.end_date)
-                if raw.empty:
-                    return None
-                raw.index = raw.index.tz_localize(None)
-                bench_df = raw[['Close']].rename(columns={'Close': 'price'})
-            bench_returns = bench_df['price'].pct_change().dropna()
+            bench_returns = self._aligned_benchmark_returns(benchmark_ticker)
+            if bench_returns is None:
+                return None
+            common = returns.index.intersection(bench_returns.dropna().index)
+            if len(common) < 5:
+                return None
         except Exception:
             return None
 
         periods_per_year = 365 / self.step
         ann_port_return = (1 + returns.mean()) ** periods_per_year - 1
-        ann_bench_return = (1 + bench_returns.mean()) ** 252 - 1  # daily -> annual
+        ann_bench_return = (1 + bench_returns.loc[common].mean()) ** periods_per_year - 1
 
         jensen_alpha = ann_port_return - (self.risk_free_rate + b * (ann_bench_return - self.risk_free_rate))
         return round(float(jensen_alpha) * 100, 2)
