@@ -35,13 +35,26 @@ PORTFOLIO_COMP_QUERY = '''
                 SUM(t1.FEE * t1.FX) as TOTAL_FEE,
                 SUM(t1.AMOUNT) as N_SHARES,
                 SUM(t1.AMOUNT * t1.PRICE * t1.FX) as TOTAL_COST,
-                '{}' as DT
+                '{}' as DT,
+                COALESCE(lf.LAST_FETCHED, '') as LAST_FETCHED
             FROM
                 'TRANSACTION' as t1
             INNER JOIN
                 'SECURITY' as t2
             ON
                 t1.TICKER = t2.TICKER
+            LEFT JOIN
+                (
+                    SELECT
+                        TICKER,
+                        MAX(DATE(DATE)) as LAST_FETCHED
+                    FROM
+                        `SECURITY_VALUES`
+                    GROUP BY
+                        TICKER
+                ) lf
+            ON
+                lf.TICKER = t1.TICKER
             WHERE
                 1 = 1
                 AND DATE(t1.DATE) <= DATE('{}')
