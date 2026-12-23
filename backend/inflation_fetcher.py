@@ -13,7 +13,12 @@ import requests
 
 from . import base
 
-WORLD_BANK_CPI_URL = 'https://api.worldbank.org/v2/country/ROU/indicator/FP.CPI.TOTL?format=json&per_page=20000'
+# Romania monthly HICP (all-items, 2025=100, ECOICOP ver.2).
+# The legacy prc_hicp_midx dataset was archived/frozen at 2025-12 by Eurostat.
+EUROSTAT_MONTHLY_CPI_URL = (
+    'https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/'
+    'prc_hicp_minr?geo=RO&coicop18=TOTAL&unit=I25'
+)
 
 _CREATE_TABLE_SQL = '''
     CREATE TABLE IF NOT EXISTS ROMANIA_CPI (
@@ -44,25 +49,35 @@ class InflationFetcher:
             return None
 
     def _fetch_romania_cpi(self):
-        resp = requests.get(WORLD_BANK_CPI_URL, timeout=30)
+        resp = requests.get(EUROSTAT_MONTHLY_CPI_URL, timeout=30)
         resp.raise_for_status()
 
         payload = resp.json()
-        if not isinstance(payload, list) or len(payload) < 2:
+        if not isinstance(payload, dict):
             return pd.DataFrame(columns=['DATE', 'CPI'])
 
-        obs = payload[1]
-        if not isinstance(obs, list):
+        value_map = payload.get('value', {})
+        dimension = payload.get('dimension', {})
+        time_dim = dimension.get('time', {}) if isinstance(dimension, dict) else {}
+        category = time_dim.get('category', {}) if isinstance(time_dim, dict) else {}
+        time_index = category.get('index', {}) if isinstance(category, dict) else {}
+
+        if not isinstance(value_map, dict) or not isinstance(time_index, dict):
             return pd.DataFrame(columns=['DATE', 'CPI'])
 
-        df = pd.DataFrame(obs)
-        if 'date' not in df.columns or 'value' not in df.columns:
+        rows = []
+        for period_key, idx in time_index.items():
+            val = value_map.get(str(idx))
+            if val is None:
+                continue
+            rows.append({'PERIOD': period_key, 'CPI': val})
+
+        if len(rows) == 0:
             return pd.DataFrame(columns=['DATE', 'CPI'])
 
-        # World Bank CPI is annual; represent each value at year-end so it can be aligned on chart dates.
-        df = df[['date', 'value']].copy()
-        df.rename(columns={'date': 'YEAR', 'value': 'CPI'}, inplace=True)
-        df['DATE'] = pd.to_datetime(df['YEAR'].astype(str) + '-12-31', errors='coerce')
+        df = pd.DataFrame(rows)
+        # Eurostat periods are monthly in YYYY-MM format. Use month-end date for alignment.
+        df['DATE'] = pd.to_datetime(df['PERIOD'], format='%Y-%m', errors='coerce') + pd.offsets.MonthEnd(0)
         df['CPI'] = pd.to_numeric(df['CPI'], errors='coerce')
         df = df.dropna(subset=['DATE', 'CPI'])
         df = df.sort_values('DATE').reset_index(drop=True)
