@@ -1,5 +1,4 @@
 from datetime import datetime, timedelta
-import imp
 import pandas as pd
 import numpy as np
 from . import fx_fetcher, misc_fetcher, ticker_fetcher, base
@@ -25,7 +24,7 @@ class PortfolioStats:
         if filters and filter_kind and filters != 'ALL':
             try:
                 df_portfolio = df_portfolio[df_portfolio[filter_kind] == filters]
-            except:
+            except Exception:
                 print('filter_kind: ', filter_kind)
         prices = self.ticker_fetcher.fetch_ticker_prices(tickers = df_portfolio.TICKER, ref_date=ref_date)
         ticker_fx = self.ticker_fetcher.fetch_ticker_fx(ref_date=ref_date)
@@ -34,12 +33,13 @@ class PortfolioStats:
         df_portfolio = pd.merge(df_portfolio, ticker_fx, on='TICKER', how='left')
 
         # Fill with 1 on local currency tickers
-        df_portfolio["VALUE"].fillna(1, inplace=True)
+        df_portfolio["VALUE"] = df_portfolio["VALUE"].fillna(1)
         df_portfolio.loc[df_portfolio.FX == '#NA', "FX"] = "RON"
 
         df_portfolio['TOTAL_VALUE'] = df_portfolio['N_SHARES'] * df_portfolio['PRICE'] * df_portfolio['VALUE']
-        df_portfolio['PROFIT'] = df_portfolio['TOTAL_VALUE'] - df_portfolio['TOTAL_COST']
-        df_portfolio['PROFIT%'] = df_portfolio['PROFIT'] * 100 / df_portfolio['TOTAL_COST']
+        df_portfolio['COST_TOTAL'] = df_portfolio['TOTAL_COST'] + df_portfolio['TOTAL_FEE']
+        df_portfolio['PROFIT'] = df_portfolio['TOTAL_VALUE'] - df_portfolio['COST_TOTAL']
+        df_portfolio['PROFIT%'] = df_portfolio['PROFIT'] * 100 / df_portfolio['COST_TOTAL']
         df_portfolio = df_portfolio.drop_duplicates(subset=['TICKER', 'COUNTRY'])
         df_portfolio['PORTFOLIO%'] = df_portfolio['TOTAL_VALUE'] * 100 / df_portfolio['TOTAL_VALUE'].sum()
 
@@ -56,7 +56,7 @@ class PortfolioStats:
         return self.df_portfolio.TOTAL_COST.sum() + self.get_fee()
     
     def get_profit(self):
-        return (self.get_nav() - self.get_cost() - self.get_fee()) - self.ref_profit
+        return (self.get_nav() - self.get_cost()) - self.ref_profit
     
     def get_security_info(self, ticker, hue = 'TICKER'):
         if hue == 'TICKER':
@@ -78,7 +78,7 @@ class PortfolioStats:
         ref_cost = self.ref_cost if self.ref_cost else self.get_cost()
         ref_profit = self.ref_profit if self.ref_profit else 0
 
-        return np.round((self.get_nav() - (self.get_cost() + self.get_fee() + ref_profit)) * 100 / ( ref_cost + 1E-24 ), 1)
+        return np.round((self.get_nav() - (self.get_cost() + ref_profit)) * 100 / ( ref_cost + 1E-24 ), 1)
 
 
     def get_profit_perc_distrib(self):
@@ -158,6 +158,30 @@ class Metric:
     def compute(self):
         raise NotImplementedError
 
+    def _period_bounds(self):
+        """Resolve (start_date, n_days, held_before_start) for this period and scope."""
+        ref_dt = utils.str2date(self.ref_dt)
+        start_dt = ref_dt - self.period.delta
+        filters = getattr(self, 'filters', None)
+        filter_kind = getattr(self, 'filter_kind', None)
+
+        db_conn = base.BaseDBConnector(self.db_path)
+        fetcher = misc_fetcher.MiscFetcher(db_conn=db_conn)
+        if filters and filter_kind and filters != 'ALL':
+            first_dt_str = fetcher.fetch_fst_trans_on_filter(filters, filter_kind)
+        else:
+            first_dt_str = fetcher.fetch_fst_trans()
+        first_dt = utils.str2date(first_dt_str) if first_dt_str else None
+
+        held_before_start = first_dt is None or first_dt < start_dt
+        if first_dt is not None and first_dt > start_dt:
+            start_dt = first_dt
+        if start_dt > ref_dt:
+            start_dt = ref_dt
+
+        n_days = (ref_dt - start_dt).total_seconds() / 86400
+        return utils.date2str(start_dt), n_days, held_before_start
+
 class Nav(Metric):
     def __init__(self, db_path, period, filters=None, filter_kind=None, ref_dt=None) -> None:
         super().__init__('nav', db_path, period, ref_dt)
@@ -175,11 +199,15 @@ class CostBasis(Metric):
         return np.round(PortfolioStats(self.db_path, self.ref_dt, self.filters, self.filter_kind).get_cost())
 
 class Fee(Metric):
-     def __init__(self, db_path, period, ref_dt=None) -> None:
+    def __init__(self, db_path, period, filters=None, filter_kind=None, ref_dt=None) -> None:
         super().__init__('fee', db_path, period, ref_dt)
-    
-     def compute(self):
-        return np.round(PortfolioStats(self.db_path, self.ref_dt).get_fee()) 
+        self.filters = filters
+        self.filter_kind = filter_kind
+
+    def compute(self):
+        return np.round(
+            PortfolioStats(self.db_path, self.ref_dt, self.filters, self.filter_kind).get_fee()
+        )
 
 class PeriodProfitVal(Metric):
     def __init__(self, db_path, period, filters=None, filter_kind=None, ref_dt=None) -> None:
@@ -188,28 +216,21 @@ class PeriodProfitVal(Metric):
         self.filter_kind = filter_kind
 
     def compute(self):
-        start_dt = utils.str2date(self.ref_dt) - self.period.delta
+        start_dt, n_days, held_before_start = self._period_bounds()
+        if n_days <= 0:
+            return 0.0
 
-        if self.filters and self.filter_kind:
-            db_conn = base.BaseDBConnector(self.db_path)
-            fetcher = misc_fetcher.MiscFetcher(db_conn=db_conn)
+        start_profit = 0
+        if held_before_start:
+            start_profit = PortfolioStats(
+                self.db_path, start_dt, self.filters, self.filter_kind
+            ).get_profit()
 
-            start_dt_filter = fetcher.fetch_fst_trans_on_filter(self.filters, self.filter_kind)
-            start_dt_filter = utils.str2date(start_dt_filter)
-            if start_dt_filter > start_dt:
-                start_dt = start_dt_filter
+        profit = PortfolioStats(
+            self.db_path, self.ref_dt, self.filters, self.filter_kind, ref_profit=start_profit
+        ).get_profit()
 
-        start_dt = utils.date2str(start_dt)
-
-        start_profit = PortfolioStats(self.db_path, start_dt, self.filters, self.filter_kind).get_profit()
-        end_profit = PortfolioStats(self.db_path, self.ref_dt, self.filters, self.filter_kind).get_profit()
-
-        profit = end_profit - start_profit
-        n_days = (utils.str2date(self.ref_dt) - utils.str2date(start_dt)).total_seconds() / (3600 * 24)
-
-        annualized_profit = profit * 365 / n_days
-
-        return annualized_profit
+        return profit * 365 / n_days
 
 class PeriodProfitPerc(Metric):
     def __init__(self, db_path, period, filters=None, filter_kind=None, ref_dt=None) -> None:
@@ -218,49 +239,51 @@ class PeriodProfitPerc(Metric):
         self.filter_kind = filter_kind
 
     def compute(self):
-        start_dt = utils.str2date(self.ref_dt) - self.period.delta
-        
+        start_dt, n_days, held_before_start = self._period_bounds()
+        if n_days <= 0:
+            return 0.0
 
-        if self.filters and self.filter_kind:
-            db_conn = base.BaseDBConnector(self.db_path)
-            fetcher = misc_fetcher.MiscFetcher(db_conn=db_conn)
+        start_profit = 0
+        if held_before_start:
+            start_profit = PortfolioStats(
+                self.db_path, start_dt, self.filters, self.filter_kind
+            ).get_profit()
 
-            start_dt_filter = fetcher.fetch_fst_trans_on_filter(self.filters, self.filter_kind)
-            start_dt_filter = utils.str2date(start_dt_filter)
-            if start_dt_filter > start_dt:
-                print('start_dt: ', start_dt)
-                print('start_dt_filter: ', start_dt_filter)
-                start_dt = start_dt_filter
-        
-        start_dt = utils.date2str(start_dt)
+        end_stats = PortfolioStats(
+            self.db_path, self.ref_dt, self.filters, self.filter_kind, ref_profit=start_profit
+        )
+        profit = end_stats.get_profit()
+        ref_cost = end_stats.get_cost()
+        if ref_cost <= 0:
+            return 0.0
 
-        start_profit = PortfolioStats(self.db_path, start_dt, self.filters, self.filter_kind).get_profit()
-        end_profit = PortfolioStats(self.db_path, self.ref_dt, self.filters, self.filter_kind).get_profit()
+        growth_factor = (ref_cost + profit) / ref_cost
+        if growth_factor <= 0:
+            return 0.0
 
-
-        profit = end_profit - start_profit
-        #n_days = self.period.delta.total_seconds() / ( 3600 * 24)
-        n_days = (utils.str2date(self.ref_dt) - utils.str2date(start_dt)).total_seconds() / ( 3600 * 24)
-
-
-        
-        ref_cost = PortfolioStats(self.db_path, self.ref_dt, self.filters, self.filter_kind).get_cost()
-
-        annualized_profit = ((ref_cost+profit)/ref_cost)**(365 * 1.0 / n_days) - 1
-
-        return  np.round(annualized_profit * 100, 2)
+        annualized_profit = growth_factor**(365 * 1.0 / n_days) - 1
+        return np.round(annualized_profit * 100, 2)
 
 class Profit(Metric):
-    def __init__(self, db_path, period, ref_dt=None) -> None:
+    def __init__(self, db_path, period, filters=None, filter_kind=None, ref_dt=None) -> None:
         super().__init__('profit', db_path, period, ref_dt)
+        self.filters = filters
+        self.filter_kind = filter_kind
+
     def compute(self):
+        start_dt, _, held_before_start = self._period_bounds()
 
-        start_dt = utils.str2date(self.ref_dt) - self.period.delta
-        start_dt = utils.date2str(start_dt)
-        
-        ref_profit = PortfolioStats(self.db_path, start_dt).get_profit()
+        start_profit = 0
+        if held_before_start:
+            start_profit = PortfolioStats(
+                self.db_path, start_dt, self.filters, self.filter_kind
+            ).get_profit()
 
-        return np.round(PortfolioStats(self.db_path, self.ref_dt, ref_profit=ref_profit).get_profit())
+        return np.round(
+            PortfolioStats(
+                self.db_path, self.ref_dt, self.filters, self.filter_kind, ref_profit=start_profit
+            ).get_profit()
+        )
 
 class DivYield(Metric):
     def __init__(self,db_path, period, filters=None, filter_kind=None, ref_dt=None) -> None:
@@ -420,3 +443,146 @@ class EquityAmtSecurity(Metric):
             print('Error::', e)
             res_ = 0
         return res_
+
+def compute_portfolio_series(db_path, dates, filters=None, filter_kind=None):
+    """Compute nav/cost/profit/fee for many reference dates in one pass.
+
+    Mirrors PortfolioStats per date (latest price on/before the date, FX
+    forward-filled with a 1.0 fallback, tickers without a price dropped) but
+    reads the database once instead of per date. Returns a DataFrame indexed
+    by the date strings with columns nav, cost, profit, fee.
+    """
+    date_list = [utils.date2str(d) for d in dates]
+    if not date_list:
+        return pd.DataFrame(columns=['nav', 'cost', 'profit', 'fee'])
+
+    unique_dates = sorted(set(date_list))
+    max_date = unique_dates[-1]
+    idx = pd.to_datetime(pd.Index(unique_dates))
+
+    db_conn = base.BaseDBConnector(db_path)
+    sql_conn = db_conn._conn
+
+    tx = pd.read_sql(
+        """
+        SELECT
+            t1.TICKER AS TICKER,
+            t2.SECTOR AS SECTOR,
+            t2.COUNTRY AS COUNTRY,
+            t2.FX AS FX,
+            DATE(t1.DATE) AS TX_DATE,
+            SUM(t1.AMOUNT) AS AMOUNT,
+            SUM(t1.AMOUNT * t1.PRICE * t1.FX) AS COST,
+            SUM(t1.FEE * t1.FX) AS FEE
+        FROM `TRANSACTION` t1
+        INNER JOIN `SECURITY` t2 ON t1.TICKER = t2.TICKER
+        WHERE DATE(t1.DATE) <= DATE(:max_date)
+        GROUP BY t1.TICKER, DATE(t1.DATE)
+        """,
+        sql_conn,
+        params={'max_date': max_date},
+    )
+
+    if filters and filter_kind and filters != 'ALL' and filter_kind in tx.columns:
+        tx = tx[tx[filter_kind] == filters]
+    if tx.empty:
+        return pd.DataFrame(
+            {'nav': 0.0, 'cost': 0.0, 'profit': 0.0, 'fee': 0.0},
+            index=unique_dates,
+        )
+
+    tickers = sorted(tx['TICKER'].unique())
+    ph = ','.join(f':t{i}' for i in range(len(tickers)))
+    params = {f't{i}': tk for i, tk in enumerate(tickers)}
+    params['max_date'] = max_date
+
+    prices = pd.read_sql(
+        f"""
+        SELECT TICKER, DATE(DATE) AS DATE, CLOSE AS PRICE
+        FROM `SECURITY_VALUES`
+        WHERE DATE(DATE) <= DATE(:max_date)
+          AND TICKER IN ({ph})
+        """,
+        sql_conn,
+        params=params,
+    )
+
+    fx_rows = pd.read_sql(
+        "SELECT CURRENCY_CD, DATE(DATE) AS DATE, VALUE FROM FX",
+        sql_conn,
+    )
+
+    fx_map = pd.read_sql(
+        f"""
+        SELECT t1.TICKER AS TICKER, t2.CURRENCY_CD AS CURRENCY_CD
+        FROM `SECURITY` t1
+        LEFT JOIN `FX_CD` t2 ON t1.FX = t2.FX
+        WHERE t1.TICKER IN ({ph})
+        """,
+        sql_conn,
+        params=params,
+    )
+
+    def latest_matrix(rows, value_col, key_col='TICKER'):
+        mat = pd.DataFrame(index=idx, columns=tickers, dtype=float)
+        for key, grp in rows.groupby(key_col):
+            if key not in mat.columns:
+                continue
+            ser = pd.Series(
+                pd.to_numeric(grp[value_col], errors='coerce').values,
+                index=pd.to_datetime(grp['DATE']),
+            ).sort_index()
+            ser = ser.groupby(level=0).last()
+            combined = ser.reindex(ser.index.union(idx)).ffill()
+            mat[key] = combined.reindex(idx)
+        return mat
+
+    def cumulative_matrix(col):
+        mat = pd.DataFrame(index=idx, columns=tickers, dtype=float)
+        for key, grp in tx.groupby('TICKER'):
+            ser = pd.Series(
+                pd.to_numeric(grp[col], errors='coerce').values,
+                index=pd.to_datetime(grp['TX_DATE']),
+            ).sort_index()
+            ser = ser.groupby(level=0).sum()
+            combined = ser.reindex(ser.index.union(idx)).fillna(0.0).cumsum()
+            mat[key] = combined.reindex(idx)
+        return mat
+
+    price_mat = latest_matrix(prices, 'PRICE')
+    shares = cumulative_matrix('AMOUNT')
+    cost = cumulative_matrix('COST')
+    fee = cumulative_matrix('FEE')
+
+    fx_lookup = {}
+    for cur, grp in fx_rows.groupby('CURRENCY_CD'):
+        ser = pd.Series(
+            pd.to_numeric(grp['VALUE'], errors='coerce').values,
+            index=pd.to_datetime(grp['DATE']),
+        ).sort_index()
+        ser = ser.groupby(level=0).last()
+        fx_lookup[cur] = ser.reindex(ser.index.union(idx)).ffill().reindex(idx)
+
+    fx_mat = pd.DataFrame(1.0, index=idx, columns=tickers)
+    for _, row in fx_map.iterrows():
+        tk = row['TICKER']
+        if tk in fx_mat.columns and row['CURRENCY_CD'] in fx_lookup:
+            fx_mat[tk] = fx_lookup[row['CURRENCY_CD']].fillna(1.0).values
+
+    has_price = price_mat.notna()
+    values = shares.where(has_price, 0.0) * price_mat.fillna(0.0) * fx_mat
+    total_cost = cost.where(has_price, 0.0).sum(axis=1)
+    total_fee = fee.where(has_price, 0.0).sum(axis=1)
+
+    nav = values.sum(axis=1)
+    cost_total = total_cost + total_fee
+
+    return pd.DataFrame(
+        {
+            'nav': nav.values,
+            'cost': cost_total.values,
+            'profit': (nav - cost_total).values,
+            'fee': total_fee.values,
+        },
+        index=unique_dates,
+    )

@@ -168,17 +168,20 @@ def performance():
             start_dt = ref_portfolio_dt
 
         date_range = list(utils.daterange(start_dt, end_dt, step))
+        dates_str = [utils.date2str(d) if not isinstance(d, str) else d for d in date_range]
 
         df_profits = pd.DataFrame()
         df_profits['date'] = list(date_range)
         ref_profit = api.PortfolioStats(DB_PATH, ref_date=start_dt, filters=filters, filter_kind=filter_kind).get_profit()
 
+        series = api.compute_portfolio_series(DB_PATH, dates_str, filters, filter_kind)
+        period_profit = series.reindex(dates_str)['profit'].values - ref_profit
+
         if kind == 'Absolute':
-            df_profits['profit'] = df_profits.date.apply(lambda x: api.PortfolioStats(DB_PATH, x, filters=filters, filter_kind=filter_kind, ref_profit=ref_profit).get_profit())
+            df_profits['profit'] = period_profit
         else:
             ref_cost = api.PortfolioStats(DB_PATH, filters=filters, filter_kind=filter_kind, ref_date=end_dt).get_cost()
-            df_profits['profit'] = df_profits.date.apply(lambda x: api.PortfolioStats(DB_PATH, x, filters=filters, filter_kind=filter_kind,
-             ref_profit=ref_profit, ref_cost=ref_cost).get_profit_perc())
+            df_profits['profit'] = np.round(period_profit * 100 / (ref_cost + 1E-24), 1)
 
         if inflation_adjusted and len(df_profits) > 0:
             try:
@@ -376,9 +379,9 @@ def metric():
         elif metric_ == 'cost_basis':
             metric_val = api.CostBasis(DB_PATH, period_, ticker, filter_kind).compute()
         elif metric_ == 'profit':
-            metric_val = api.Profit(DB_PATH, period_).compute()
+            metric_val = api.Profit(DB_PATH, period_, ticker, filter_kind).compute()
         elif metric_ == 'fee':
-            metric_val = api.Fee(DB_PATH, period_).compute()
+            metric_val = api.Fee(DB_PATH, period_, ticker, filter_kind).compute()
         elif metric_ == 'annualized_profit_period':
             metric_val = api.PeriodProfitVal(DB_PATH, period_, ticker, filter_kind).compute()
         elif metric_ == 'annualized_profit_perc_period':
